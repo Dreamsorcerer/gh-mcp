@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -6,6 +7,11 @@ from aiohttp import ClientHandlerType, ClientRequest, ClientResponse, ClientSess
 from aiohttp_mcp_server import ToolError
 
 MAX_PAGES: Final = 10
+# How much of an error response is logged, and is shown to the model when it
+# is not GitHub's JSON: outages are answered with whole HTML pages.
+_MAX_ERROR_BODY: Final = 500
+
+logger = logging.getLogger("gh_mcp")
 
 
 class GitHubError(ToolError):
@@ -17,11 +23,24 @@ class GitHubError(ToolError):
 
 
 async def _check_errors(req: ClientRequest, handler: ClientHandlerType) -> ClientResponse:
-    """Map error responses to a GitHubError."""
+    """Log error responses and map them to a GitHubError."""
     resp = await handler(req)
     if resp.ok:
         return resp
-    message = body = await resp.text()
+    body = await resp.text()
+    excerpt = " ".join(body.split())
+    if len(excerpt) > _MAX_ERROR_BODY:
+        excerpt = excerpt[:_MAX_ERROR_BODY] + "…"
+    logger.warning(
+        "GitHub %s %s -> HTTP %s (request id %s): %s",
+        req.method,
+        # Without the query, which is what signs a download URL.
+        req.url.with_query(None),
+        resp.status,
+        resp.headers.get("X-GitHub-Request-Id"),
+        excerpt,
+    )
+    message = excerpt
     try:
         parsed = json.loads(body)
     except ValueError:
@@ -34,6 +53,19 @@ async def _check_errors(req: ClientRequest, handler: ClientHandlerType) -> Clien
         raise GitHubError(
             resp.status,
             f"GitHub rate limited this call. Retry in {retry_after} seconds: {message}",
+        )
+    if resp.status >= 500:
+        # A write may have been carried out before GitHub failed to answer it.
+        advice = (
+            "Retry later"
+            if req.method == hdrs.METH_GET
+            else "The change may have been made all the same, so check before retrying"
+        )
+        raise GitHubError(
+            resp.status,
+            f"GitHub server error (HTTP {resp.status}), usually a temporary outage"
+            " (https://www.githubstatus.com) rather than a problem with the arguments."
+            f" {advice}. It answered: {message}",
         )
     raise GitHubError(resp.status, f"GitHub API error (HTTP {resp.status}): {message}")
 

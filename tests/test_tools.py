@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import logging
 import zipfile
 from pathlib import Path
 
@@ -196,6 +197,85 @@ async def test_failed_write_is_audited(
     (entry,) = audit_entries(audit_path)
     assert entry["decision"] == "error"
     assert "HTTP 404" in str(entry["detail"])
+
+
+PR_ARGS: dict[str, object] = {
+    "repo": "o/r",
+    "title": "t",
+    "body": "b",
+    "head": "h",
+    "base": "main",
+}
+
+
+def github_log(caplog: pytest.LogCaptureFixture) -> str:
+    """The one line logged about a call to GitHub."""
+    (record,) = (r for r in caplog.records if r.name == "gh_mcp")
+    assert record.levelno == logging.WARNING
+    return record.getMessage()
+
+
+async def test_github_error_is_logged(
+    make_app: MakeApp, fake_github: FakeGitHub, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake_github.add(
+        "POST",
+        "/repos/o/r/pulls",
+        {"message": "Validation Failed", "errors": [{"message": "No commits between main and h"}]},
+        status=422,
+        headers={"X-GitHub-Request-Id": "AB12:34CD"},
+    )
+    client = await make_app([Rule(actions=["pr:create"], repos=["o/r"])])
+    result = await call_tool(client, "create_pr", PR_ARGS)
+    assert "Validation Failed" in tool_error(result)
+    # What was asked of GitHub, and all of its answer, are there to diagnose from.
+    logged = github_log(caplog)
+    for part in ("POST", "/repos/o/r/pulls", "422", "AB12:34CD", "No commits between main and h"):
+        assert part in logged
+
+
+async def test_github_outage_page_is_cut_short(
+    make_app: MakeApp,
+    fake_github: FakeGitHub,
+    audit_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # While it is down, GitHub answers with a whole HTML page.
+    page = "<!DOCTYPE html>\n<title>Unicorn!</title>\n" + "<p>padding</p>\n" * 1000
+    fake_github.add("POST", "/repos/o/r/pulls", page, status=502)
+    client = await make_app([Rule(actions=["pr:create"], repos=["o/r"])])
+    result = await call_tool(client, "create_pr", PR_ARGS)
+    # The model and the audit log (and so the digest) get the start of it only.
+    error = tool_error(result)
+    (entry,) = audit_entries(audit_path)
+    for text in (error, str(entry["detail"])):
+        assert "HTTP 502" in text
+        assert "Unicorn!" in text
+        assert len(text) < 1000
+    assert len(github_log(caplog)) < 1000
+
+
+async def test_download_error_log_omits_signature(
+    make_app: MakeApp,
+    fake_github: FakeGitHub,
+    aiohttp_client: AiohttpClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = await make_app([READ_ALL])
+    # The signed-URL host, where the link has expired: every path is a 404.
+    logs_client = await aiohttp_client(web.Application())
+    fake_github.add(
+        "GET",
+        "/repos/o/r/actions/jobs/5/logs",
+        "",
+        status=302,
+        headers={"Location": str(logs_client.make_url("/signed/logs?sig=s3cret"))},
+    )
+    result = await call_tool(client, "get_job_logs", {"repo": "o/r", "job_id": 5})
+    assert "HTTP 404" in tool_error(result)
+    logged = github_log(caplog)
+    assert "/signed/logs" in logged
+    assert "s3cret" not in logged
 
 
 async def test_create_fork(

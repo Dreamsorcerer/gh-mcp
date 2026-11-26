@@ -1,6 +1,7 @@
 """Command-line entry point: ``gh-mcp --config gh-mcp.toml``."""
 
 import argparse
+import logging
 import socket
 from pathlib import Path
 
@@ -17,6 +18,7 @@ def main() -> None:
     )
     parser.add_argument("--config", type=Path, required=True, help="TOML confi file")
     args = parser.parse_args()
+    logging.basicConfig()
     cfg = load_config(args.config)
     fds = daemon.listen_fds()
     if len(fds) != 1:
