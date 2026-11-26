@@ -52,6 +52,20 @@ class Resolution(TypedDict):
     take: NotRequired[Literal["branch", "from_branch"]]
 
 
+async def _branch_head(gh: ClientSession, repo: str, branch: str) -> str:
+    """The sha of the commit ``branch`` is at."""
+    ref = f"refs/heads/{branch}"
+    # Not GitHub's lookup of a single ref (git/ref/...), which can 404
+    # for every branch of an advisory's temporary private fork.
+    async with gh.get(f"/repos/{repo}/git/refs/heads/{branch}") as resp:
+        found = await resp.json()
+    for candidate in found if isinstance(found, list) else (found,):
+        if candidate["ref"] == ref:
+            sha: str = candidate["object"]["sha"]
+            return sha
+    raise ToolError(f"{repo} has no branch {branch}")
+
+
 async def create_branch(
     ctx: MCPRequest, repo: Repo, branch: Branch, from_branch: Branch | None = None
 ) -> GitRef:
@@ -62,8 +76,7 @@ async def create_branch(
         if from_branch is None:
             async with gate.gh.get(f"/repos/{repo}") as resp:
                 from_branch = (await resp.json())["default_branch"]
-        async with gate.gh.get(f"/repos/{repo}/git/ref/heads/{from_branch}") as resp:
-            sha = (await resp.json())["object"]["sha"]
+        sha = await _branch_head(gate.gh, repo, from_branch)
         payload = {"ref": f"refs/heads/{branch}", "sha": sha}
         async with gate.gh.post(f"/repos/{repo}/git/refs", json=payload) as resp:
             await resp.json()
@@ -226,8 +239,7 @@ async def commit_files(
         branch = apply_prefix(branch, write.constraints.get("branch_prefix", ""))
         message = apply_prefix(message, write.constraints.get("message_prefix", ""))
 
-        async with gate.gh.get(f"/repos/{repo}/git/ref/heads/{branch}") as resp:
-            head = (await resp.json())["object"]["sha"]
+        head = await _branch_head(gate.gh, repo, branch)
         async with gate.gh.get(f"/repos/{repo}/git/commits/{head}") as resp:
             base_tree = (await resp.json())["tree"]["sha"]
 
@@ -293,8 +305,7 @@ async def _build_merge(
     branch's version. A file both changed, differently, is a conflict for
     ``resolutions`` to settle. Returns the branch's resulting sha and URL.
     """
-    async with gh.get(f"/repos/{repo}/git/ref/heads/{branch}") as resp:
-        head = (await resp.json())["object"]["sha"]
+    head = await _branch_head(gh, repo, branch)
     # ``source...head`` is the branch's side: its changes since the merge base.
     async with gh.get(
         f"/repos/{repo}/compare/{source}...{head}", params={"per_page": "1"}

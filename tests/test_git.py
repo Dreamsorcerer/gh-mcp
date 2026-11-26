@@ -15,10 +15,15 @@ GIT_RULE = Rule(
 )
 
 
+def branch_ref(branch: str, sha: str) -> dict[str, object]:
+    """A branch at the commit ``sha``, as GitHub describes one."""
+    return {"ref": f"refs/heads/{branch}", "object": {"sha": sha}}
+
+
 def add_git_routes(gh: FakeGitHub) -> None:
     gh.add("GET", "/repos/o/r", {"default_branch": "main"})
-    gh.add("GET", "/repos/o/r/git/ref/heads/main", {"object": {"sha": "base000"}})
-    gh.add("GET", "/repos/o/r/git/ref/heads/agent/fix", {"object": {"sha": "head111"}})
+    gh.add("GET", "/repos/o/r/git/refs/heads/main", branch_ref("main", "base000"))
+    gh.add("GET", "/repos/o/r/git/refs/heads/agent/fix", branch_ref("agent/fix", "head111"))
     gh.add("POST", "/repos/o/r/git/refs", {"ref": "refs/heads/agent/fix"}, status=201)
     gh.add("GET", "/repos/o/r/git/commits/head111", {"tree": {"sha": "tree222"}})
     gh.add("POST", "/repos/o/r/git/blobs", {"sha": "blob333"}, status=201)
@@ -64,9 +69,7 @@ async def test_create_branch_explicit_source_and_idempotent_prefix(
     make_app: MakeApp, fake_github: FakeGitHub
 ) -> None:
     add_git_routes(fake_github)
-    fake_github.add(
-        "GET", "/repos/o/r/git/ref/heads/dev", {"object": {"sha": "dev999"}}
-    )
+    fake_github.add("GET", "/repos/o/r/git/refs/heads/dev", branch_ref("dev", "dev999"))
     client = await make_app([GIT_RULE])
     result = await call_tool(
         client,
@@ -78,6 +81,40 @@ async def test_create_branch_explicit_source_and_idempotent_prefix(
     assert posted[3] == {"ref": "refs/heads/agent/fix", "sha": "dev999"}
     # The default branch was never looked up.
     assert not any(r[1] == "/repos/o/r" for r in fake_github.requests)
+
+
+async def test_branch_found_where_github_lists_longer_names_too(
+    make_app: MakeApp, fake_github: FakeGitHub
+) -> None:
+    add_git_routes(fake_github)
+    fake_github.add(
+        "GET",
+        "/repos/o/r/git/refs/heads/dev",
+        [branch_ref("dev", "dev999"), branch_ref("dev-2", "two222")],
+    )
+    client = await make_app([GIT_RULE])
+    result = await call_tool(
+        client, "create_branch", {"repo": "o/r", "branch": "fix", "from_branch": "dev"}
+    )
+    assert result["structuredContent"]["sha"] == "dev999"
+
+
+async def test_missing_branch_is_not_one_with_a_longer_name(
+    make_app: MakeApp, fake_github: FakeGitHub
+) -> None:
+    """Asked for a branch there is none of, GitHub lists those its name starts."""
+    add_git_routes(fake_github)
+    fake_github.add(
+        "GET", "/repos/o/r/git/refs/heads/agent/fix", [branch_ref("agent/fix-2", "two222")]
+    )
+    client = await make_app([GIT_RULE])
+    result = await call_tool(
+        client,
+        "commit_files",
+        {"repo": "o/r", "branch": "fix", "message": "m", "files": [{"path": "a", "content": "b"}]},
+    )
+    assert "o/r has no branch agent/fix" in tool_error(result)
+    assert not writes(fake_github)
 
 
 async def test_commit_files(
@@ -313,7 +350,7 @@ async def test_git_denied_without_rule(make_app: MakeApp, fake_github: FakeGitHu
         ("commit_files", {"branch": "x/%2e%2e/%2e%2e/main"}),
         ("commit_files", {"branch": "../main?"}),
         ("commit_files", {"branch": "..\\main#"}),
-        ("create_branch", {"branch": "fix", "from_branch": "../../../../x/y/git/ref/heads/z"}),
+        ("create_branch", {"branch": "fix", "from_branch": "../../../../x/y/git/refs/heads/z"}),
         ("merge_branch", {"branch": "x/./../../main"}),
         # Another repository's branch, in GitHub's comparison syntax.
         ("merge_branch", {"branch": "fix", "from_branch": "other:main"}),
