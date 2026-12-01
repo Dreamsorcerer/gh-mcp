@@ -1,6 +1,6 @@
 """Shared plumbing for tool implementations."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Annotated, Final
@@ -99,7 +99,7 @@ class Gate:
         action: str,
         resource: str,
         *,
-        detail: str | None = None,
+        detail: str | Callable[[Constraints], str] | None = None,
     ) -> AsyncIterator[Write]:
         """Run one write under policy, auditing every outcome.
 
@@ -111,7 +111,8 @@ class Gate:
         approves this specific call out-of-band: a single-use URL served
         by this server, behind the same login as the OAuth flow, bound to
         the caller's subject. ``detail`` is the human-readable description
-        of the action shown on that approval page.
+        of the action shown on that approval page, or a function giving it
+        from the matched rule's constraints where they change what is done.
         """
         assert not action.endswith(":read"), action
         decision = self.policy.check(action, resource)
@@ -145,7 +146,7 @@ class Gate:
         ctx: MCPRequest,
         tool: str,
         resource: str,
-        detail: str | None,
+        detail: str | Callable[[Constraints], str] | None,
         decision: Decision,
     ) -> Decision:
         """Resolve an ``elicit`` decision by asking the user to approve.
@@ -164,6 +165,8 @@ class Gate:
                 decision,
                 reason=f"{decision.reason}, which requires an authenticated user",
             )
+        if callable(detail):
+            detail = detail(decision.constraints)
         description = f"{detail or tool} in {resource}"
         result = await ctx.elicit(
             "approval",

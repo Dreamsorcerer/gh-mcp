@@ -24,6 +24,7 @@ from conftest import (
     call_tool,
     tool_error,
 )
+from test_git import add_git_routes
 from yarl import URL
 
 from gh_mcp.config import Constraints, Rule
@@ -35,6 +36,11 @@ ELICIT_PR = Rule(
     actions=["pr:create", "pr:update", "repo:fork"],
     effect="elicit",
     constraints=Constraints(draft_only=True, title_prefix="[agent] "),
+)
+ELICIT_COMMIT = Rule(
+    actions=["git:commit"],
+    effect="elicit",
+    constraints=Constraints(branch_prefix="agent/"),
 )
 PR_ARGS: dict[str, object] = {
     "repo": "octo/hello",
@@ -164,6 +170,45 @@ async def test_fork_approved_in_browser(
     result = await retry(client, "create_fork", args, state)
     assert result["structuredContent"]["full_name"] == "sam/hello"
     assert fake_github.requests[0][:2] == ("POST", "/repos/octo/hello/forks")
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "asked"),
+    [
+        (
+            "commit_files",
+            {"message": "m", "files": [{"path": "a", "content": "b"}]},
+            "commit to branch agent/fix",
+        ),
+        ("merge_branch", {"from_branch": "dev"}, "merge dev into branch agent/fix"),
+    ],
+)
+async def test_git_approval_names_the_branch_written(
+    make_app: MakeApp,
+    fake_github: FakeGitHub,
+    tool: str,
+    args: dict[str, object],
+    asked: str,
+) -> None:
+    """The page names the branch as the rule's prefix has it, the one written to."""
+    add_git_routes(fake_github)
+    fake_github.add(
+        "POST",
+        "/repos/o/r/merges",
+        {"sha": "merge777", "html_url": "https://github.com/o/r/commit/merge777"},
+        status=201,
+    )
+    client = await make_app([ELICIT_COMMIT], auth=True)
+    args = {"repo": "o/r", "branch": "fix", **args}
+    path, state = await start_approval(client, tool, args)
+
+    async with client.get(path, headers=BROWSER) as page:
+        assert f"{asked} in o/r" in await page.text()
+    async with client.post(path, data={"approve": "on"}, headers=BROWSER):
+        pass
+
+    result = await retry(client, tool, args, state)
+    assert result["structuredContent"]["branch"] == "agent/fix"
 
 
 async def test_submit_without_approve_denies(

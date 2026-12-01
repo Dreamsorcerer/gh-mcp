@@ -8,6 +8,7 @@ from aiohttp import ClientSession
 from aiohttp_mcp_server import Doc, MCPRequest, ToolError
 from pydantic import Field
 
+from ..config import Constraints
 from ..github import GitHubError
 from ..policy import apply_prefix
 from ._base import GATE, Branch, Repo
@@ -68,6 +69,11 @@ class Resolution(TypedDict):
     take: NotRequired[Literal["branch", "from_branch"]]
 
 
+def _prefixed(branch: str, constraints: Constraints) -> str:
+    """``branch`` as the matched rule's constraints have it named."""
+    return apply_prefix(branch, constraints.get("branch_prefix", ""))
+
+
 async def _branch_head(gh: ClientSession, repo: str, branch: str) -> str:
     """The sha of the commit ``branch`` is at."""
     ref = f"refs/heads/{branch}"
@@ -88,7 +94,7 @@ async def create_branch(
     """Create a branch from another branch's head (default branch if omitted)."""
     gate = ctx.http.app[GATE]
     async with gate.write(ctx, "create_branch", "git:branch", repo) as write:
-        branch = apply_prefix(branch, write.constraints.get("branch_prefix", ""))
+        branch = _prefixed(branch, write.constraints)
         if from_branch is None:
             async with gate.gh.get(f"/repos/{repo}") as resp:
                 from_branch = (await resp.json())["default_branch"]
@@ -306,8 +312,14 @@ async def commit_files(
         # Whether they can be made tells the caller something of what the files hold.
         gate.check(ctx, "commit_files", "code:read", repo)
 
-    async with gate.write(ctx, "commit_files", "git:commit", repo) as write:
-        branch = apply_prefix(branch, write.constraints.get("branch_prefix", ""))
+    async with gate.write(
+        ctx,
+        "commit_files",
+        "git:commit",
+        repo,
+        detail=lambda constraints: f"commit to branch {_prefixed(branch, constraints)}",
+    ) as write:
+        branch = _prefixed(branch, write.constraints)
         message = apply_prefix(message, write.constraints.get("message_prefix", ""))
 
         head = await _branch_head(gate.gh, repo, branch)
@@ -510,9 +522,18 @@ async def merge_branch(
             raise ToolError(
                 f"The resolution of {resolution['path']} needs either content or take"
             )
-    async with gate.write(ctx, "merge_branch", "git:commit", repo) as write:
+    async with gate.write(
+        ctx,
+        "merge_branch",
+        "git:commit",
+        repo,
+        detail=lambda constraints: (
+            f"merge {from_branch or 'the default branch'}"
+            f" into branch {_prefixed(branch, constraints)}"
+        ),
+    ) as write:
         constraints = write.constraints
-        branch = apply_prefix(branch, constraints.get("branch_prefix", ""))
+        branch = _prefixed(branch, constraints)
         if from_branch is None:
             async with gate.gh.get(f"/repos/{repo}") as resp:
                 source: str = (await resp.json())["default_branch"]
