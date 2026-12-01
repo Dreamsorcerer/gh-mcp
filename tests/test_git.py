@@ -1,10 +1,11 @@
+import base64
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import FakeGitHub, MakeApp, call_tool, tool_error
-from test_tools import audit_entries
+from test_tools import READ_ALL, audit_entries
 
 from gh_mcp.config import Constraints, Rule
 
@@ -332,6 +333,155 @@ async def test_commit_files_requires_files(
         {"repo": "o/r", "branch": "fix", "message": "m", "files": []},
     )
     assert "Invalid arguments" in tool_error(result)
+    assert not fake_github.requests
+
+
+def add_blob(gh: FakeGitHub, sha: str, content: bytes) -> None:
+    """Serve the blob ``sha`` as GitHub does: base64, broken into lines."""
+    encoded = base64.encodebytes(content).decode()
+    gh.add("GET", f"/repos/o/r/git/blobs/{sha}", {"content": encoded, "encoding": "base64"})
+
+
+async def test_commit_files_makes_replacements(
+    make_app: MakeApp, fake_github: FakeGitHub
+) -> None:
+    """A file sent as replacements is committed whole, with those made in its text."""
+    add_git_routes(fake_github)
+    add_tree(fake_github, "tree222", {"run.sh": ("100755", "oldrun")})
+    add_blob(fake_github, "oldrun", "#!/bin/sh\n# Zoë's\necho one\necho two\n".encode())
+    client = await make_app([GIT_RULE, READ_ALL])
+    result = await call_tool(
+        client,
+        "commit_files",
+        {
+            "repo": "o/r",
+            "branch": "fix",
+            "message": "m",
+            "files": [
+                {
+                    "path": "run.sh",
+                    "replacements": [
+                        {"old": "echo one\n", "new": "echo 1\necho 1.5\n"},
+                        # Only to be found in what the first has left.
+                        {"old": "1.5\necho two", "new": "2"},
+                    ],
+                },
+                {"path": "new.txt", "content": "whole\n"},
+            ],
+        },
+    )
+    assert not result.get("isError"), result
+    posts = [r for r in fake_github.requests if r[0] == "POST"]
+    assert [r[3] for r in posts if r[1] == "/repos/o/r/git/blobs"] == [
+        {"content": "#!/bin/sh\n# Zoë's\necho 1\necho 2\n", "encoding": "utf-8"},
+        {"content": "whole\n", "encoding": "utf-8"},
+    ]
+    (tree,) = (r[3] for r in posts if r[1] == "/repos/o/r/git/trees")
+    assert tree == {
+        "base_tree": "tree222",
+        "tree": [
+            # Still executable.
+            {"path": "run.sh", "mode": "100755", "type": "blob", "sha": "blob333"},
+            {"path": "new.txt", "mode": "100644", "type": "blob", "sha": "blob333"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("files", "error"),
+    [
+        (
+            [{"path": "src/a.py", "replacements": [{"old": "x = 2", "new": "x = 3"}]}],
+            "replacement 1 is not in src/a.py on agent/fix",
+        ),
+        (
+            # The same text but for its line endings, which is worth telling.
+            [{"path": "win.txt", "replacements": [{"old": "one\ntwo", "new": "1\n2"}]}],
+            "the file's lines end with \\r\\n",
+        ),
+        (
+            # Either of the two blank lines, which share a line break.
+            [{"path": "src/a.py", "replacements": [{"old": "\n\n", "new": "\n"}]}],
+            "replacement 1 is in src/a.py more than once",
+        ),
+        (
+            [{"path": "src/b.py", "replacements": [{"old": "x", "new": "y"}]}],
+            "agent/fix has no regular file src/b.py",
+        ),
+        (
+            # Written back with replacements made, it would be a symlink no longer.
+            [{"path": "link", "replacements": [{"old": "a.py", "new": "b.py"}]}],
+            "agent/fix has no regular file link",
+        ),
+        (
+            [{"path": "logo.png", "replacements": [{"old": "PNG", "new": "GIF"}]}],
+            "logo.png is not valid UTF-8 text",
+        ),
+        (
+            [
+                {
+                    "path": "src/a.py",
+                    "content": "x = 2\n",
+                    "replacements": [{"old": "x = 1", "new": "x = 2"}],
+                }
+            ],
+            "src/a.py needs either content or replacements",
+        ),
+        (
+            # Each made in the file as it is, one would undo the other.
+            [
+                {"path": "src/a.py", "replacements": [{"old": "x = 1", "new": "x = 2"}]},
+                {"path": "src/a.py", "replacements": [{"old": "y = 1", "new": "y = 2"}]},
+            ],
+            "src/a.py is listed more than once",
+        ),
+    ],
+)
+async def test_commit_files_refuses_replacements_it_cannot_make(
+    make_app: MakeApp, fake_github: FakeGitHub, files: list[dict[str, object]], error: str
+) -> None:
+    add_git_routes(fake_github)
+    add_tree(
+        fake_github,
+        "tree222",
+        {
+            "src/a.py": ("100644", "olda"),
+            "link": ("120000", "oldlink"),
+            "logo.png": ("100644", "oldpng"),
+            "win.txt": ("100644", "oldwin"),
+        },
+    )
+    add_blob(fake_github, "olda", b"x = 1\n\n\ny = 1\n")
+    add_blob(fake_github, "oldlink", b"src/a.py")
+    add_blob(fake_github, "oldpng", b"\x89PNG\r\n\x1a\n")
+    add_blob(fake_github, "oldwin", b"one\r\ntwo\r\n")
+    client = await make_app([GIT_RULE, READ_ALL])
+    result = await call_tool(
+        client,
+        "commit_files",
+        {"repo": "o/r", "branch": "fix", "message": "m", "files": files},
+    )
+    assert error in tool_error(result)
+    assert not writes(fake_github)
+
+
+async def test_commit_files_replacements_need_read_access(
+    make_app: MakeApp, fake_github: FakeGitHub
+) -> None:
+    """Whether one can be made tells of a file's content, as reading it would."""
+    add_git_routes(fake_github)
+    client = await make_app([GIT_RULE])
+    result = await call_tool(
+        client,
+        "commit_files",
+        {
+            "repo": "o/r",
+            "branch": "fix",
+            "message": "m",
+            "files": [{"path": "src/a.py", "replacements": [{"old": "a", "new": "b"}]}],
+        },
+    )
+    assert "code:read not permitted for o/r" in tool_error(result)
     assert not fake_github.requests
 
 

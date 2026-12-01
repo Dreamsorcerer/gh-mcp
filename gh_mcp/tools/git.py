@@ -1,5 +1,6 @@
 """Git tools: branches, commits and merges via the Git Data API."""
 
+import base64
 from collections.abc import Collection, Mapping, Sequence
 from typing import Annotated, Final, Literal, NotRequired, TypedDict
 
@@ -15,6 +16,7 @@ from ._base import GATE, Branch, Repo
 _COMPARE_LIMIT: Final = 300
 _DIRECTORY: Final = "040000"
 _SUBMODULE: Final = "160000"
+_REGULAR: Final = frozenset({"100644", "100755"})
 
 # A file's (mode, sha) in a tree.
 _Entry = tuple[str, str]
@@ -31,10 +33,24 @@ class GitRef(TypedDict):
     url: str
 
 
+class Replacement(TypedDict):
+    """One change to a file's text: ``old``, found there exactly once, becomes ``new``.
+
+    ``old`` has to match the text exactly, whitespace included, and take in
+    enough of what surrounds it to be found only once. Replacements are made
+    in order, each in the text the ones before it left.
+    """
+
+    old: str
+    new: str
+
+
 class FileEdit(TypedDict):
     path: str
-    # Omit to delete the file.
+    # The file's whole content. Omit it and replacements to delete the file.
     content: NotRequired[str]
+    # Instead of content: the changes to make in the text the file has.
+    replacements: NotRequired[list[Replacement]]
     # Omit to keep an existing file's mode (new files become "100644").
     mode: NotRequired[Literal["100644", "100755"]]
 
@@ -162,6 +178,46 @@ def _obstructed(path: str, listings: _Listings) -> bool:
     return entry is not None and entry[0] == _DIRECTORY
 
 
+async def _replaced(
+    gh: ClientSession, repo: str, branch: str, file: FileEdit, entry: _Entry | None
+) -> FileEdit:
+    """``file`` as an edit giving its whole content: what its replacements leave.
+
+    They are made in the text of ``entry``, the file as ``branch`` has it.
+    """
+    path = file["path"]
+    if entry is None or entry[0] not in _REGULAR:
+        raise ToolError(f"{branch} has no regular file {path} to make replacements in")
+    async with gh.get(f"/repos/{repo}/git/blobs/{entry[1]}") as resp:
+        blob = await resp.json()
+    try:
+        text = base64.b64decode(blob["content"]).decode()
+    except UnicodeDecodeError:
+        raise ToolError(f"{path} is not valid UTF-8 text") from None
+    for number, replacement in enumerate(file["replacements"], start=1):
+        old = replacement["old"]
+        start = text.find(old)
+        if start == -1:
+            after = " (once those before it are made)" if number > 1 else ""
+            # Easily missed in a file as read, and the same text otherwise.
+            if old.replace("\n", "\r\n") in text:
+                advice = "the file's lines end with \\r\\n, as they have to in old and new"
+            else:
+                advice = "it has to match exactly, whitespace included"
+            raise ToolError(
+                f"The old text of replacement {number} is not in {path} on {branch}"
+                f"{after}: {advice}"
+            )
+        # Looked for from the next character on, as occurrences may overlap.
+        if text.find(old, start + 1) != -1:
+            raise ToolError(
+                f"The old text of replacement {number} is in {path} more than once:"
+                " extend it with the text around it until it is there only once"
+            )
+        text = text[:start] + replacement["new"] + text[start + len(old) :]
+    return {**file, "content": text}
+
+
 async def _blob_entries(
     gh: ClientSession,
     repo: str,
@@ -229,11 +285,26 @@ async def commit_files(
 ) -> GitRef:
     """Create a commit on a branch.
 
-    Each entry replaces the file at ``path`` with ``content`` (omit
-    ``content`` to delete the file). Existing files keep their current
-    mode unless ``mode`` is set, new files are created as "100644".
+    Each entry writes the file at ``path``: give its whole ``content``, or
+    the ``replacements`` to make in the text it has on the branch (to change
+    part of a large file without resending it), or neither to delete the
+    file. Existing files keep their current mode unless ``mode`` is set,
+    new files are created as "100644".
     """
     gate = ctx.http.app[GATE]
+    listed: set[str] = set()
+    for file in files:
+        path = file["path"]
+        if "content" in file and "replacements" in file:
+            raise ToolError(f"{path} needs either content or replacements, not both")
+        if path in listed:
+            raise ToolError(
+                f"{path} is listed more than once: give all its changes in one entry"
+            )
+        listed.add(path)
+    if any("replacements" in file for file in files):
+        # Whether they can be made tells the caller something of what the files hold.
+        gate.check(ctx, "commit_files", "code:read", repo)
 
     async with gate.write(ctx, "commit_files", "git:commit", repo) as write:
         branch = apply_prefix(branch, write.constraints.get("branch_prefix", ""))
@@ -243,10 +314,20 @@ async def commit_files(
         async with gate.gh.get(f"/repos/{repo}/git/commits/{head}") as resp:
             base_tree = (await resp.json())["tree"]["sha"]
 
-        lookups = [f["path"] for f in files if "content" in f and "mode" not in f]
+        lookups = [
+            f["path"]
+            for f in files
+            if "replacements" in f or ("content" in f and "mode" not in f)
+        ]
         current, _ = await _tree_entries(gate.gh, repo, base_tree, lookups)
+        edits = [
+            await _replaced(gate.gh, repo, branch, f, current.get(f["path"]))
+            if "replacements" in f
+            else f
+            for f in files
+        ]
         modes = {path: mode for path, (mode, _) in current.items()}
-        entries = await _blob_entries(gate.gh, repo, files, modes)
+        entries = await _blob_entries(gate.gh, repo, edits, modes)
         tree = await _write_tree(gate.gh, repo, base_tree, entries)
         sha, write.url = await _commit(gate.gh, repo, branch, message, tree, [head])
     return {"sha": sha, "branch": branch, "url": write.url}
