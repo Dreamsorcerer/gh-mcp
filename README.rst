@@ -16,7 +16,7 @@ Note: This is not designed to be a fully flexible package; I have no intention o
 publishing it on PyPI. Instead it represents the tools I'm looking for, but it should
 be easy to fork and add/edit the tools on offer for your particular needs.
 
----
+----
 
 I personally keep a local agent in a container with write access to the git repo
 (but no credentials access to push), so my overall setup looks something like this:
