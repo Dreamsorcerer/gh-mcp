@@ -25,6 +25,18 @@ Usage
 
 See ``example-config.toml`` for the full configuration format.
 
+I personally keep a local agent in a container with write access to the git repo
+(but no credentials access to push), so my overall setup looks something like this:
+
+```mermaid
+flowchart LR
+    B("MCP -- with credentials to github") -->|https| A[GitHub]
+    C[Desktop -- manual push to GH] -->|ssh| A
+    D[Local container with agent] <-->|https| B
+    D -->|repo write| C
+    E[Remote agent] <-->|https| B
+```
+
 Policy
 ------
 
