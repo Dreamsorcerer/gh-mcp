@@ -12,6 +12,7 @@ from pytest_aiohttp import AiohttpClient
 from gh_mcp.audit import AuditLog
 from gh_mcp.config import Rule
 from gh_mcp.github import github_session
+from gh_mcp.lock import ENGINE, LockEngine
 from gh_mcp.policy import PolicyEngine
 from gh_mcp.tools import ALL_TOOLS, GATE, Gate
 
@@ -97,6 +98,7 @@ def make_app(
         session = github_session("test-pat", api_url)
         app = web.Application()
         app[GATE] = Gate(session, PolicyEngine(rules), AuditLog(audit_path))
+        app[ENGINE] = LockEngine("github.com", "test-pat")
         extra: dict[str, Any] = {}
         if auth:
             # Token auth plus a header-based browser identity, standing in

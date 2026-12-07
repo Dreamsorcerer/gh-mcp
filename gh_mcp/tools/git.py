@@ -1,4 +1,4 @@
-"""Git tools: branches, commits and merges via the Git Data API."""
+"""Git tools: branches, commits, merges and the Actions lockfile, via the Git Data API."""
 
 import base64
 from collections.abc import Collection, Mapping, Sequence
@@ -10,6 +10,7 @@ from pydantic import Field
 
 from ..config import Constraints
 from ..github import GitHubError
+from ..lock import ENGINE, Finding, reads
 from ..policy import apply_prefix
 from ._base import GATE, Branch, Repo
 
@@ -18,6 +19,10 @@ _COMPARE_LIMIT: Final = 300
 _DIRECTORY: Final = "040000"
 _SUBMODULE: Final = "160000"
 _REGULAR: Final = frozenset({"100644", "100755"})
+# What locking a branch's actions copies of it. Far more than workflows and
+# the actions kept beside them come to, and as much as one call is to fetch.
+_LOCK_FILES: Final = 200
+_LOCK_FILE_BYTES: Final = 1024 * 1024
 
 # A file's (mode, sha) in a tree.
 _Entry = tuple[str, str]
@@ -32,6 +37,15 @@ class GitRef(TypedDict):
     branch: str
     sha: str
     url: str
+
+
+class Locked(GitRef):
+    """A branch with the actions its workflows use locked."""
+
+    # The files the commit changed: none, if the lockfile was up to date already.
+    changed: list[str]
+    # What gh-actions-lock reports of the workflows, none of it an error.
+    findings: list[Finding]
 
 
 class Replacement(TypedDict):
@@ -184,6 +198,13 @@ def _obstructed(path: str, listings: _Listings) -> bool:
     return entry is not None and entry[0] == _DIRECTORY
 
 
+async def _blob(gh: ClientSession, repo: str, sha: str) -> bytes:
+    """The content of the blob ``sha``."""
+    async with gh.get(f"/repos/{repo}/git/blobs/{sha}") as resp:
+        content: str = (await resp.json())["content"]
+    return base64.b64decode(content)
+
+
 async def _replaced(
     gh: ClientSession, repo: str, branch: str, file: FileEdit, entry: _Entry | None
 ) -> FileEdit:
@@ -194,10 +215,8 @@ async def _replaced(
     path = file["path"]
     if entry is None or entry[0] not in _REGULAR:
         raise ToolError(f"{branch} has no regular file {path} to make replacements in")
-    async with gh.get(f"/repos/{repo}/git/blobs/{entry[1]}") as resp:
-        blob = await resp.json()
     try:
-        text = base64.b64decode(blob["content"]).decode()
+        text = (await _blob(gh, repo, entry[1])).decode()
     except UnicodeDecodeError:
         raise ToolError(f"{path} is not valid UTF-8 text") from None
     for number, replacement in enumerate(file["replacements"], start=1):
@@ -554,3 +573,133 @@ async def merge_branch(
             )
         sha, write.url = merged
     return {"sha": sha, "branch": branch, "url": write.url}
+
+
+async def _lock_inputs(gh: ClientSession, repo: str, root: str) -> dict[str, _Entry]:
+    """The entry of each file in the tree ``root`` that gh-actions-lock reads.
+
+    Found in one listing of the whole tree, as the actions a repository
+    defines may be anywhere in it.
+    """
+    async with gh.get(
+        f"/repos/{repo}/git/trees/{root}", params={"recursive": "1"}
+    ) as resp:
+        listing = await resp.json()
+    if listing["truncated"]:
+        raise ToolError(f"Cannot lock: {repo} has more files than GitHub lists at once")
+    found: dict[str, _Entry] = {}
+    for entry in listing["tree"]:
+        path, mode = entry["path"], entry["mode"]
+        if mode == _DIRECTORY or not reads(path):
+            continue
+        # Copied as it is, neither would be read as the file it stands for.
+        if mode not in _REGULAR:
+            raise ToolError(f"Cannot lock: {path} is a symlink or a submodule")
+        if entry["size"] > _LOCK_FILE_BYTES:
+            raise ToolError(f"Cannot lock: {path} is over {_LOCK_FILE_BYTES} bytes")
+        found[path] = (mode, entry["sha"])
+    if len(found) > _LOCK_FILES:
+        raise ToolError(
+            f"Cannot lock: {repo} has over {_LOCK_FILES} workflow and action files"
+        )
+    return found
+
+
+def _written(path: str, content: bytes | None) -> FileEdit:
+    """The edit that leaves the file at ``path`` with ``content``: gone, if ``None``."""
+    if content is None:
+        return {"path": path}
+    try:
+        return {"path": path, "content": content.decode()}
+    except UnicodeDecodeError:
+        raise ToolError(f"{path} is not valid UTF-8 text") from None
+
+
+async def lock_actions(
+    ctx: MCPRequest,
+    repo: Repo,
+    branch: Branch,
+    workflows: Annotated[
+        list[str] | None,
+        Doc("Paths of the workflows to lock, e.g. '.github/workflows/ci.yml' (default: all)"),
+    ] = None,
+    relock: Annotated[
+        bool,
+        Doc(
+            "Bring locked refs that have moved, like 'v4' or 'main', up to the"
+            " commit they are at now (--relock)"
+        ),
+    ] = False,
+    narrow: Annotated[
+        bool,
+        Doc(
+            "Rewrite a partial version being locked, like 'v4', to the full one"
+            " it is at (false: --no-narrow)"
+        ),
+    ] = True,
+    local_actions: Annotated[
+        Literal["migrate", "ignore"] | None,
+        Doc(
+            "For a local action ('./...') that uses other actions: 'migrate' has the"
+            " workflows use it as '$/...', which is locked (--migrate-local-actions);"
+            " 'ignore' leaves it as it is, unlocked (--ignore-local-actions)"
+        ),
+    ] = None,
+) -> Locked:
+    """Update the Actions lockfile (.github/workflows/actions.lock) of a branch.
+
+    Runs GitHub's gh-actions-lock on the branch's workflows and commits what
+    it changes: the lockfile, which pins every action they use to a commit,
+    and any ``uses:`` it rewrites. Call it once a change to what a workflow
+    uses is committed. Locking all workflows also drops the lockfile's
+    entries for deleted ones. If it finds a problem it cannot fix, nothing
+    is committed and the error lists what to change.
+    """
+    gate = ctx.http.app[GATE]
+    # A workflow may use any action there is, and the lockfile tells of each
+    # one's repository: its commits, tags and the actions it uses in turn.
+    gate.check_everywhere(ctx, "lock_actions", "code:read", repo)
+    async with gate.write(
+        ctx,
+        "lock_actions",
+        "git:commit",
+        repo,
+        detail=lambda constraints: (
+            f"lock the actions used on branch {_prefixed(branch, constraints)}"
+        ),
+    ) as write:
+        branch = _prefixed(branch, write.constraints)
+        message = apply_prefix(
+            "Update the Actions lockfile", write.constraints.get("message_prefix", "")
+        )
+
+        head = await _branch_head(gate.gh, repo, branch)
+        async with gate.gh.get(f"/repos/{repo}/git/commits/{head}") as resp:
+            base_tree = (await resp.json())["tree"]["sha"]
+        current = await _lock_inputs(gate.gh, repo, base_tree)
+        files = {
+            path: await _blob(gate.gh, repo, sha) for path, (_, sha) in current.items()
+        }
+        changed, findings = await ctx.http.app[ENGINE].lock(
+            files,
+            workflows=workflows or (),
+            relock=relock,
+            narrow=narrow,
+            local_actions=local_actions,
+        )
+        if changed:
+            edits = [_written(path, content) for path, content in sorted(changed.items())]
+            modes = {path: mode for path, (mode, _) in current.items()}
+            entries = await _blob_entries(gate.gh, repo, edits, modes)
+            tree = await _write_tree(gate.gh, repo, base_tree, entries)
+            sha, write.url = await _commit(gate.gh, repo, branch, message, tree, [head])
+        else:
+            # Nothing to commit: the lockfile already holds for the workflows.
+            sha, write.url = head, f"https://github.com/{repo}/tree/{branch}"
+    return {
+        "sha": sha,
+        "branch": branch,
+        "url": write.url,
+        "changed": sorted(changed),
+        "findings": findings,
+    }

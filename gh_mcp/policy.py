@@ -80,6 +80,22 @@ class PolicyEngine:
             0,
         )
 
+    def allows_everywhere(self, action: str) -> bool:
+        """Whether ``action`` is allowed on every repository there could be.
+
+        That takes a rule allowing it on all of them (naming no ``repos``, or
+        "*" among them), with none before it that denies the action or wants
+        the user's approval of it: such a rule may take in any repository.
+        """
+        for rule in self._rules:
+            if not any(fnmatchcase(action, a) for a in rule["actions"]):
+                continue
+            if rule.get("effect", "allow") != "allow":
+                return False
+            if "*" in rule.get("repos", ("*",)):
+                return True
+        return False
+
 
 def apply_prefix(text: str, prefix: str) -> str:
     """Prepend ``prefix`` unless already present (idempotent on updates)."""

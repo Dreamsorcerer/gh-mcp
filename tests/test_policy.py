@@ -110,3 +110,34 @@ def test_resource_matching_is_case_insensitive() -> None:
     )
     assert not engine.check("pr:create", "Evil/Repo").allowed
     assert engine.check("pr:create", "good/repo").allowed
+
+
+@pytest.mark.parametrize(
+    ("rules", "everywhere"),
+    [
+        ([Rule(actions=["*:read"])], True),
+        ([Rule(actions=["*:read"], repos=["o/*", "*"])], True),
+        # Some are allowed first, and then the rest.
+        ([Rule(actions=["code:read"], repos=["o/*"]), Rule(actions=["*:read"])], True),
+        ([Rule(actions=["*:read"], repos=["o/*"])], False),
+        ([Rule(actions=["issue:read"])], False),
+        ([], False),
+        # A rule ahead of the one for all may keep any of them from it.
+        (
+            [
+                Rule(actions=["code:read"], repos=["secret/*"], effect="deny"),
+                Rule(actions=["*:read"]),
+            ],
+            False,
+        ),
+        (
+            [
+                Rule(actions=["code:read"], repos=["o/*"], effect="elicit"),
+                Rule(actions=["*:read"]),
+            ],
+            False,
+        ),
+    ],
+)
+def test_allows_everywhere(rules: list[Rule], everywhere: bool) -> None:
+    assert PolicyEngine(rules).allows_everywhere("code:read") is everywhere

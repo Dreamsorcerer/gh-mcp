@@ -3,6 +3,7 @@
 import secrets
 from collections.abc import AsyncIterator
 from typing import Final
+from urllib.parse import urlsplit
 
 import aiohttp_mcp_server
 from aiohttp import web
@@ -16,6 +17,7 @@ from .config import (
     Config,
 )
 from .github import github_session
+from .lock import ENGINE, LockEngine
 from .policy import PolicyEngine
 from .tools import ALL_TOOLS, GATE, Gate
 
@@ -39,6 +41,7 @@ async def _check_credentials(username: str, password: str, request: web.Request)
 
 def build_app(cfg: Config) -> web.Application:
     gh_cfg = cfg["github"]
+    api_url = gh_cfg.get("api_url", DEFAULT_API_URL)
     policy = PolicyEngine(cfg.get("rule", []))
     audit_cfg = cfg.get("audit", {})
     audit_path = audit_cfg.get("path", DEFAULT_AUDIT_PATH)
@@ -55,6 +58,9 @@ def build_app(cfg: Config) -> web.Application:
     app = web.Application()
     app[USERS] = auth_cfg["users"]
     app[AUDIT_LOG] = audit
+    # GitHub's API is at "api." before the name gh-actions-lock knows a host by.
+    web_host = (urlsplit(api_url).hostname or "").removeprefix("api.")
+    app[ENGINE] = LockEngine(web_host, gh_cfg["token"])
     aiohttp_mcp_server.setup(
         app,
         name="gh-mcp",
@@ -67,9 +73,7 @@ def build_app(cfg: Config) -> web.Application:
     )
 
     async def github_client(app: web.Application) -> AsyncIterator[None]:
-        async with github_session(
-            gh_cfg["token"], gh_cfg.get("api_url", DEFAULT_API_URL)
-        ) as sess:
+        async with github_session(gh_cfg["token"], api_url) as sess:
             app[GATE] = Gate(sess, policy, audit)
             yield
 

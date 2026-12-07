@@ -5,12 +5,22 @@ from conftest import TEST_PASSWORD
 from pytest_aiohttp import AiohttpClient
 
 from gh_mcp.config import load_config
+from gh_mcp.lock import ENGINE, LockEngine
 from gh_mcp.server import build_app
 
 
 @pytest.fixture
 def example_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)  # audit.jsonl goes to a tmp dir
+
+
+def test_build_app_runs_gh_actions_lock_for_the_api_host(
+    example_env: None, example_config_file: Path
+) -> None:
+    cfg = load_config(example_config_file)
+    assert build_app(cfg)[ENGINE] == LockEngine("github.com", "github_pat_...")
+    cfg["github"]["api_url"] = "https://api.octo.ghe.com"
+    assert build_app(cfg)[ENGINE] == LockEngine("octo.ghe.com", "github_pat_...")
 
 
 async def test_build_app_requires_auth(

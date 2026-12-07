@@ -91,6 +91,22 @@ class Gate:
             raise ToolError(reason)
         return decision.constraints
 
+    def check_everywhere(self, ctx: MCPRequest, tool: str, action: str, resource: str) -> None:
+        """Enforce that policy allows a read on every repository there could be.
+
+        For a tool that, called on ``resource``, may tell of any other: on
+        deny, audit and raise for the model.
+        """
+        assert action.endswith(":read"), action
+        if self.policy.allows_everywhere(action):
+            return
+        reason = f"{tool} requires {action} on every repository, which policy does not allow"
+        self.audit.record(
+            subject=_subject(ctx), tool=tool, action=action,
+            resource=resource, decision="deny", detail=reason,
+        )
+        raise ToolError(reason)
+
     @asynccontextmanager
     async def write(
         self,
