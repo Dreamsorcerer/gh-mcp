@@ -55,6 +55,19 @@ repos = ["aio-libs/*", "Dreamsorcerer/*"]
 branch_prefix = "agent/"
 message_prefix = "[agent] "
 
+# Commits to contributors' pull requests: to the branch of one from a fork
+# of aiohttp, where its author allows edits by maintainers. No prefix, as
+# the branch is theirs, and each push is approved by the user. This needs a
+# classic token (a fine-grained one cannot write to another user's
+# repository), and to come after the rule above, which is the one to match
+# aio-libs/aiohttp.
+[[rule]]
+actions = ["git:commit"]
+repos = ["*/aiohttp"]
+effect = "elicit"
+[rule.constraints]
+message_prefix = "[agent] "
+
 # Comments and issues, marked as agent-authored.
 [[rule]]
 actions = ["issue:comment", "issue:create"]

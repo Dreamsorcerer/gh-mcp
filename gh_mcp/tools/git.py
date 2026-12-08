@@ -1,6 +1,11 @@
-"""Git tools: branches, commits, merges and the Actions lockfile, via the Git Data API."""
+"""Git tools: branches, commits, merges and the Actions lockfile.
+
+Written via the Git Data API, or by a push where that cannot write.
+"""
 
 import base64
+import re
+import time
 from collections.abc import Collection, Mapping, Sequence
 from typing import Annotated, Final, Literal, NotRequired, TypedDict
 
@@ -12,7 +17,18 @@ from ..config import Constraints
 from ..github import GitHubError
 from ..lock import ENGINE, Finding, reads
 from ..policy import apply_prefix
-from ._base import GATE, Branch, Repo
+from ..push import (
+    BLOB,
+    COMMIT,
+    TREE,
+    Objects,
+    commit_object,
+    object_sha,
+    send,
+    store,
+    tree_object,
+)
+from ._base import GATE, Branch, Gate, Repo
 
 # GitHub lists at most this many of a comparison's changed files.
 _COMPARE_LIMIT: Final = 300
@@ -23,6 +39,11 @@ _REGULAR: Final = frozenset({"100644", "100755"})
 # the actions kept beside them come to, and as much as one call is to fetch.
 _LOCK_FILES: Final = 200
 _LOCK_FILE_BYTES: Final = 1024 * 1024
+# What the name and email a commit gives its author cannot have in them.
+_NOT_IN_IDENTITY: Final = re.compile(r"[<>\x00-\x1f]")
+# The most directories deep a file can be for a push to commit it, as each is
+# a step further into rebuilding its tree: far more than files are kept in.
+_MAX_DEPTH: Final = 200
 
 # A file's (mode, sha) in a tree.
 _Entry = tuple[str, str]
@@ -243,6 +264,16 @@ async def _replaced(
     return {**file, "content": text}
 
 
+def _mode(file: FileEdit, modes: Mapping[str, str | None]) -> str:
+    """The mode ``file`` is written with.
+
+    ``modes`` gives the current mode of the files that have one; an edit
+    keeps an executable executable unless it sets a mode itself.
+    """
+    default = "100755" if modes.get(file["path"]) == "100755" else "100644"
+    return file.get("mode", default)
+
+
 async def _blob_entries(
     gh: ClientSession,
     repo: str,
@@ -251,8 +282,7 @@ async def _blob_entries(
 ) -> list[dict[str, object]]:
     """Tree entries applying ``files``, uploading the content of each.
 
-    ``modes`` gives the current mode of the files that have one; an edit
-    keeps an executable executable unless it sets a mode itself.
+    ``modes`` is as for :func:`_mode`.
     """
     entries: list[dict[str, object]] = []
     for file in files:
@@ -261,11 +291,10 @@ async def _blob_entries(
             blob = {"content": content, "encoding": "utf-8"}
             async with gh.post(f"/repos/{repo}/git/blobs", json=blob) as resp:
                 sha = (await resp.json())["sha"]
-        default = "100755" if modes.get(file["path"]) == "100755" else "100644"
         entries.append(
             {
                 "path": file["path"],
-                "mode": file.get("mode", default),
+                "mode": _mode(file, modes),
                 "type": "blob",
                 "sha": sha,
             }
@@ -299,6 +328,175 @@ async def _commit(
     ) as resp:
         await resp.json()
     return data["sha"], data["html_url"]
+
+
+async def _writable(gh: ClientSession, repo: str) -> bool:
+    """Whether GitHub's API will create git objects in ``repo`` for the token's user.
+
+    That takes leave to push to the repository as a whole. Where GitHub says
+    they may only read it, a pull request's author may still let them push
+    to its branch.
+    """
+    async with gh.get(f"/repos/{repo}") as resp:
+        permissions = (await resp.json()).get("permissions") or {}
+    # Only a user is told what they may do. Another caller is told nothing, or
+    # (an app's token) that it may do nothing, whatever it can: for those the
+    # API is to give the answer.
+    reads = permissions.get("pull") is True
+    return not (reads and permissions.get("push") is False)
+
+
+async def _author(gh: ClientSession) -> str:
+    """The token's user as git names a commit's author: "name <email>".
+
+    By the public email of their profile, or else the address GitHub has
+    stand in for it. The one its API commits under is the user's primary
+    address, which takes more of a token to read.
+    """
+    async with gh.get("/user") as resp:
+        user = await resp.json()
+    login: str = user["login"]
+    name = _NOT_IN_IDENTITY.sub("", user.get("name") or "").strip() or login
+    email = user.get("email") or f"{user['id']}+{login}@users.noreply.github.com"
+    return f"{name} <{_NOT_IN_IDENTITY.sub('', email)}>"
+
+
+def _rebuilt(
+    listings: _Listings,
+    changes: Mapping[str, _Entry | None],
+    objects: Objects,
+    prefix: str,
+    sha: str | None,
+) -> str | None:
+    """The tree a directory becomes with ``changes`` made in it, added to ``objects``.
+
+    The directory is the one at ``prefix``: the tree ``sha`` listed there in
+    ``listings``, or ``None`` for one yet to be. The changes are to the files
+    at those paths in it: an entry to put there, or ``None`` to remove one.
+    Returns the new tree's sha, or ``None`` if that leaves the directory empty.
+    """
+    entries = {} if sha is None else dict(listings[prefix])
+    # The tree is rebuilt from GitHub's listing, which has to be all of it and
+    # just as git holds it: whatever is not would be lost to the commit.
+    if sha is not None and object_sha(TREE, tree_object(entries)) != sha:
+        raise ToolError(
+            f"Cannot commit: GitHub does not list {prefix or 'the top directory'}"
+            " as git holds it"
+        )
+    files: dict[str, _Entry | None] = {}
+    inside: dict[str, dict[str, _Entry | None]] = {}
+    for path, entry in changes.items():
+        name, below, _ = path.removeprefix(prefix).partition("/")
+        if below:
+            inside.setdefault(name, {})[path] = entry
+        else:
+            files[name] = entry
+    for name, entry in files.items():
+        current = entries.get(name)
+        if name in inside:
+            raise ToolError(
+                f"{prefix}{name} cannot be both a file and a directory: change"
+                " the one, then the other in a commit after it"
+            )
+        if current is not None and current[0] == _DIRECTORY:
+            raise ToolError(f"{prefix}{name} is a directory, not a file")
+        if entry is not None:
+            entries[name] = entry
+        elif current is None:
+            raise ToolError(f"There is no file {prefix}{name} to delete")
+        else:
+            del entries[name]
+    for name, within in inside.items():
+        current = entries.get(name)
+        if current is not None and current[0] != _DIRECTORY:
+            raise ToolError(f"{prefix}{name} is a file, not a directory")
+        made = _rebuilt(
+            listings, within, objects, f"{prefix}{name}/", current and current[1]
+        )
+        if made is None:
+            entries.pop(name, None)
+        else:
+            entries[name] = (_DIRECTORY, made)
+    return store(objects, TREE, tree_object(entries)) if entries else None
+
+
+async def _push_edits(
+    gate: Gate,
+    repo: str,
+    branch: str,
+    message: str,
+    head: str,
+    base_tree: str,
+    edits: Sequence[FileEdit],
+    modes: Mapping[str, str | None],
+) -> tuple[str, str]:
+    """Commit ``edits`` onto ``branch`` by a push: the new commit's sha and URL.
+
+    As :func:`_commit_edits` does, with the commit and what is new of its
+    tree built here: for a repository the token's user may not push to as a
+    whole, but may to this branch of it.
+    """
+    objects: Objects = {}
+    changes: dict[str, _Entry | None] = {}
+    for file in edits:
+        path = file["path"]
+        parts = path.split("/")
+        if "\0" in path or not {"", ".", ".."}.isdisjoint(parts):
+            raise ToolError(f"{path!r} is no path for a file to be at")
+        if len(parts) - 1 > _MAX_DEPTH:
+            raise ToolError(
+                f"A file over {_MAX_DEPTH} directories deep cannot be committed here"
+            )
+        content = file.get("content")
+        changes[path] = (
+            None
+            if content is None
+            else (_mode(file, modes), store(objects, BLOB, content.encode()))
+        )
+    _, listings = await _tree_entries(gate.gh, repo, base_tree, list(changes))
+    # Should nothing be left at all, that is a tree to git like any other.
+    tree = _rebuilt(listings, changes, objects, "", base_tree) or store(
+        objects, TREE, b""
+    )
+    author = await _author(gate.gh)
+    commit = commit_object(tree, [head], author, int(time.time()), message)
+    sha = store(objects, COMMIT, commit)
+    try:
+        await send(gate.git, repo, branch, head, sha, objects)
+    except GitHubError as exc:
+        if exc.status != 403:
+            raise
+        raise ToolError(
+            f"{exc} The token's user may not push to {repo} itself: only to the"
+            " branch of a pull request from it whose author allows edits by"
+            " maintainers."
+        ) from None
+    return sha, f"https://github.com/{repo}/commit/{sha}"
+
+
+async def _commit_edits(
+    gate: Gate,
+    repo: str,
+    branch: str,
+    message: str,
+    head: str,
+    base_tree: str,
+    edits: Sequence[FileEdit],
+    modes: Mapping[str, str | None],
+) -> tuple[str, str]:
+    """Commit ``edits`` onto ``branch``: the new commit's sha and URL.
+
+    ``head`` is the commit the branch is at, ``base_tree`` that one's tree.
+    Each edit gives its file's whole content, or none to delete the file;
+    ``modes`` is as for :func:`_mode`.
+    """
+    if not await _writable(gate.gh, repo):
+        return await _push_edits(
+            gate, repo, branch, message, head, base_tree, edits, modes
+        )
+    entries = await _blob_entries(gate.gh, repo, edits, modes)
+    tree = await _write_tree(gate.gh, repo, base_tree, entries)
+    return await _commit(gate.gh, repo, branch, message, tree, [head])
 
 
 async def commit_files(
@@ -358,9 +556,9 @@ async def commit_files(
             for f in files
         ]
         modes = {path: mode for path, (mode, _) in current.items()}
-        entries = await _blob_entries(gate.gh, repo, edits, modes)
-        tree = await _write_tree(gate.gh, repo, base_tree, entries)
-        sha, write.url = await _commit(gate.gh, repo, branch, message, tree, [head])
+        sha, write.url = await _commit_edits(
+            gate, repo, branch, message, head, base_tree, edits, modes
+        )
     return {"sha": sha, "branch": branch, "url": write.url}
 
 
@@ -690,9 +888,9 @@ async def lock_actions(
         if changed:
             edits = [_written(path, content) for path, content in sorted(changed.items())]
             modes = {path: mode for path, (mode, _) in current.items()}
-            entries = await _blob_entries(gate.gh, repo, edits, modes)
-            tree = await _write_tree(gate.gh, repo, base_tree, entries)
-            sha, write.url = await _commit(gate.gh, repo, branch, message, tree, [head])
+            sha, write.url = await _commit_edits(
+                gate, repo, branch, message, head, base_tree, edits, modes
+            )
         else:
             # Nothing to commit: the lockfile already holds for the workflows.
             sha, write.url = head, f"https://github.com/{repo}/tree/{branch}"

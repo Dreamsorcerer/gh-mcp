@@ -1,10 +1,18 @@
+import base64
 import json
 import logging
 from collections.abc import Mapping
 from typing import Any, Final
 
-from aiohttp import ClientHandlerType, ClientRequest, ClientResponse, ClientSession, hdrs
+from aiohttp import (
+    ClientHandlerType,
+    ClientRequest,
+    ClientResponse,
+    ClientSession,
+    hdrs,
+)
 from aiohttp_mcp_server import ToolError
+from yarl import URL
 
 MAX_PAGES: Final = 10
 # How much of an error response is logged, and is shown to the model when it
@@ -79,6 +87,26 @@ def github_session(token: str, api_url: str) -> ClientSession:
             hdrs.AUTHORIZATION: f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
         },
+        middlewares=(_check_errors,),
+    )
+
+
+def web_url(api_url: str) -> URL:
+    """Where GitHub itself is, going by where its API is.
+
+    That is at "api." before the web host's name, or under a path of it.
+    """
+    api = URL(api_url)
+    return api.origin().with_host((api.host or "").removeprefix("api."))
+
+
+def git_session(token: str, api_url: str) -> ClientSession:
+    """A session for git's own protocol, which GitHub serves at its web host."""
+    # As git gives GitHub a token: for the password of whichever user.
+    credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return ClientSession(
+        base_url=web_url(api_url),
+        headers={hdrs.AUTHORIZATION: f"Basic {credentials}"},
         middlewares=(_check_errors,),
     )
 

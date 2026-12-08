@@ -22,7 +22,8 @@ def branch_ref(branch: str, sha: str) -> dict[str, object]:
 
 
 def add_git_routes(gh: FakeGitHub) -> None:
-    gh.add("GET", "/repos/o/r", {"default_branch": "main"})
+    # As GitHub tells a token's user of a repository they may push to.
+    gh.add("GET", "/repos/o/r", {"default_branch": "main", "permissions": {"push": True}})
     gh.add("GET", "/repos/o/r/git/refs/heads/main", branch_ref("main", "base000"))
     gh.add("GET", "/repos/o/r/git/refs/heads/agent/fix", branch_ref("agent/fix", "head111"))
     gh.add("POST", "/repos/o/r/git/refs", {"ref": "refs/heads/agent/fix"}, status=201)

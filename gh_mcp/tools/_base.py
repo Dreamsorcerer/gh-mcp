@@ -62,6 +62,8 @@ class Gate:
     """Policy check + audit logging wrapper shared by every tool."""
 
     gh: ClientSession
+    # GitHub as git itself reaches it, for what its API cannot write.
+    git: ClientSession
     policy: PolicyEngine
     audit: AuditLog
 
