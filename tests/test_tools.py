@@ -8,9 +8,11 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from conftest import FakeGitHub, MakeApp, call_tool, tool_error
+from pydantic import TypeAdapter
 from pytest_aiohttp import AiohttpClient
 
 from gh_mcp.config import Constraints, Rule
+from gh_mcp.tools.pulls import PRSummary
 
 READ_ALL = Rule(actions=["*:read"])
 
@@ -53,6 +55,47 @@ async def test_get_pr_diff_uses_diff_accept(
     )
     assert result["content"][0]["text"].startswith("diff --git")
     assert fake_github.requests[0][4]["Accept"] == "application/vnd.github.diff"
+
+
+async def test_list_prs_includes_pr_from_deleted_account(
+    make_app: MakeApp, fake_github: FakeGitHub
+) -> None:
+    fake_github.add(
+        "GET",
+        "/repos/o/r/pulls",
+        [
+            {
+                "number": 2,
+                "title": "Fix leak",
+                "state": "open",
+                "user": {"login": "sam"},
+                "draft": False,
+                "base": {"label": "o:main", "ref": "main"},
+                "head": {"label": "sam:fix", "ref": "fix"},
+                "html_url": "https://github.com/o/r/pull/2",
+            },
+            {
+                "number": 1,
+                "title": "Add feature",
+                "state": "closed",
+                "user": {"login": "ghost"},
+                "draft": False,
+                "base": {"label": "o:main", "ref": "main"},
+                # What GitHub has of the head once its owner's account is deleted.
+                "head": {"label": None, "ref": "feature", "user": None, "repo": None},
+                "html_url": "https://github.com/o/r/pull/1",
+            },
+        ],
+    )
+    client = await make_app([READ_ALL])
+    result = await call_tool(client, "list_prs", {"repo": "o/r", "state": "all"})
+    prs = result["structuredContent"]
+    assert [(pr["number"], pr["author"], pr["head"]) for pr in prs] == [
+        (2, "sam", "sam:fix"),
+        (1, "ghost", None),
+    ]
+    # One entry breaking the output schema has a client reject the whole listing.
+    TypeAdapter(list[PRSummary]).validate_python(prs, strict=True)
 
 
 async def test_read_denied_without_rule(make_app: MakeApp, fake_github: FakeGitHub) -> None:

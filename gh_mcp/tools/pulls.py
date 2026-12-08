@@ -19,7 +19,7 @@ class PRSummary(TypedDict):
     author: str
     draft: bool
     base: str
-    head: str
+    head: str | None
     url: str
 
 
@@ -36,7 +36,7 @@ class PRDetail(TypedDict):
     author: str
     draft: bool
     base: str
-    head: str
+    head: str | None
     body: str | None
     mergeable_state: str
     reviews: list[ReviewInfo]
@@ -64,6 +64,7 @@ def pr_summary(item: dict[str, Any]) -> PRSummary:
         "author": item["user"]["login"],
         "draft": item["draft"],
         "base": item["base"]["ref"],
+        # Null once the account that owned the head branch has been deleted.
         "head": item["head"]["label"],
         "url": item["html_url"],
     }
