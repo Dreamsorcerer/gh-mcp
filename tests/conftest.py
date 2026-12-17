@@ -93,6 +93,8 @@ class FakeGitHub:
             "CONTENT_TYPE": request.content_type,
             "CONTENT_LENGTH": str(len(body)),
         }
+        if "Git-Protocol" in request.headers:
+            env["HTTP_GIT_PROTOCOL"] = request.headers["Git-Protocol"]
         proc = await asyncio.create_subprocess_exec(
             "git",
             "http-backend",
@@ -130,13 +132,14 @@ def make_app(
         gh_app = web.Application()
         gh_app.router.add_route("*", "/{tail:.*}", fake_github.handler)
         gh_client = await aiohttp_client(gh_app)
-        api_url = str(gh_client.make_url(""))
+        origin = gh_client.make_url("")
+        api_url = str(origin)
         fake_github.base_url = api_url.rstrip("/")
 
         session = github_session("test-pat", api_url)
-        git = git_session("test-pat", api_url)
+        git = git_session("test-pat", origin)
         app = web.Application()
-        app[GATE] = Gate(session, git, PolicyEngine(rules), AuditLog(audit_path))
+        app[GATE] = Gate(session, git, origin, PolicyEngine(rules), AuditLog(audit_path))
         app[ENGINE] = LockEngine("github.com", "test-pat")
         extra: dict[str, Any] = {}
         if auth:

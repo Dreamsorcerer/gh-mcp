@@ -1,10 +1,9 @@
-"""Git tools: branches, commits, merges and the Actions lockfile.
+"""Git tools: branches, commits, cherry-picks, merges and the Actions lockfile.
 
-Written via the Git Data API, or by a push where that cannot write.
+Written via the Git Data API or by a push.
 """
 
 import base64
-import re
 import time
 from collections.abc import Collection, Mapping, Sequence
 from typing import Annotated, Final, Literal, NotRequired, TypedDict
@@ -14,8 +13,9 @@ from aiohttp_mcp_server import Doc, MCPRequest, ToolError
 from pydantic import Field
 
 from ..config import Constraints
-from ..github import GitHubError
+from ..github import GitHubError, git_identity
 from ..lock import ENGINE, Finding, reads
+from ..merge import PickResolution, merged_mode, pick
 from ..policy import apply_prefix
 from ..push import (
     BLOB,
@@ -39,8 +39,6 @@ _REGULAR: Final = frozenset({"100644", "100755"})
 # the actions kept beside them come to, and as much as one call is to fetch.
 _LOCK_FILES: Final = 200
 _LOCK_FILE_BYTES: Final = 1024 * 1024
-# What the name and email a commit gives its author cannot have in them.
-_NOT_IN_IDENTITY: Final = re.compile(r"[<>\x00-\x1f]")
 # The most directories deep a file can be for a push to commit it, as each is
 # a step further into rebuilding its tree: far more than files are kept in.
 _MAX_DEPTH: Final = 200
@@ -346,21 +344,6 @@ async def _writable(gh: ClientSession, repo: str) -> bool:
     return not (reads and permissions.get("push") is False)
 
 
-async def _author(gh: ClientSession) -> str:
-    """The token's user as git names a commit's author: "name <email>".
-
-    By the public email of their profile, or else the address GitHub has
-    stand in for it. The one its API commits under is the user's primary
-    address, which takes more of a token to read.
-    """
-    async with gh.get("/user") as resp:
-        user = await resp.json()
-    login: str = user["login"]
-    name = _NOT_IN_IDENTITY.sub("", user.get("name") or "").strip() or login
-    email = user.get("email") or f"{user['id']}+{login}@users.noreply.github.com"
-    return f"{name} <{_NOT_IN_IDENTITY.sub('', email)}>"
-
-
 def _rebuilt(
     listings: _Listings,
     changes: Mapping[str, _Entry | None],
@@ -458,8 +441,8 @@ async def _push_edits(
     tree = _rebuilt(listings, changes, objects, "", base_tree) or store(
         objects, TREE, b""
     )
-    author = await _author(gate.gh)
-    commit = commit_object(tree, [head], author, int(time.time()), message)
+    name, email = await git_identity(gate.gh)
+    commit = commit_object(tree, [head], f"{name} <{email}>", int(time.time()), message)
     sha = store(objects, COMMIT, commit)
     try:
         await send(gate.git, repo, branch, head, sha, objects)
@@ -562,6 +545,62 @@ async def commit_files(
     return {"sha": sha, "branch": branch, "url": write.url}
 
 
+async def cherry_pick(
+    ctx: MCPRequest,
+    repo: Repo,
+    branch: Branch,
+    sha: Annotated[
+        str, Doc("Full SHA of the commit to pick"), Field(pattern=r"^[a-fA-F0-9]{40}$")
+    ],
+    mainline: Annotated[
+        int | None, Field(ge=1), Doc("For a merge commit, which parent to diff against (1-based)")
+    ] = None,
+    resolutions: Annotated[
+        list[PickResolution] | None,
+        Doc("Only after a conflict: settle each file with content or take 'branch' or 'commit'"),
+    ] = None,
+) -> GitRef:
+    """Cherry-pick one commit in this repository onto an existing branch.
+
+    Keeps the original author, date and message, recording the source SHA as
+    with git cherry-pick -x. An empty pick returns the unchanged branch tip.
+    On conflict nothing is pushed: call again with resolutions for each file.
+    """
+    gate = ctx.http.app[GATE]
+    gate.check(ctx, "cherry_pick", "code:read", repo)
+    sha = sha.lower()
+    relative = f" relative to parent {mainline}" if mainline is not None else ""
+    async with gate.write(
+        ctx,
+        "cherry_pick",
+        "git:commit",
+        repo,
+        detail=lambda constraints: (
+            f"cherry-pick {sha}{relative} onto branch {_prefixed(branch, constraints)}"
+            + (" with conflict resolutions" if resolutions else "")
+        ),
+    ) as write:
+        branch = _prefixed(branch, write.constraints)
+        head = await _branch_head(gate.gh, repo, branch)
+        picked = await pick(
+            gate.gh,
+            gate.git_url / f"{repo}.git",
+            gate.git.headers["Authorization"],
+            head,
+            sha,
+            mainline=mainline,
+            resolutions=resolutions or (),
+            message_prefix=write.constraints.get("message_prefix", ""),
+        )
+        if picked is None:
+            sha, write.url = head, f"https://github.com/{repo}/tree/{branch}"
+        else:
+            sha, pack = picked
+            await send(gate.git, repo, branch, head, sha, pack)
+            write.url = f"https://github.com/{repo}/commit/{sha}"
+    return {"sha": sha, "branch": branch, "url": write.url}
+
+
 def _existing(path: str, entry: _Entry | None) -> dict[str, object]:
     """The tree entry putting ``entry`` at ``path``, or removing it if ``None``."""
     if entry is None:
@@ -569,14 +608,6 @@ def _existing(path: str, entry: _Entry | None) -> dict[str, object]:
     mode, sha = entry
     kind = "commit" if mode == _SUBMODULE else "blob"
     return {"path": path, "mode": mode, "type": kind, "sha": sha}
-
-
-def _merged_mode(
-    base: _Entry | None, ours: _Entry | None, theirs: _Entry | None
-) -> str | None:
-    """The mode of a file merged from these versions: the side changing it wins."""
-    was, mine, their = (entry and entry[0] for entry in (base, ours, theirs))
-    return (mine if their == was else their) or mine or their
 
 
 async def _github_merge(
@@ -708,7 +739,7 @@ async def _build_merge(
     for path, resolution in settled.items():
         if "content" in resolution:
             edits.append({"path": path, "content": resolution["content"]})
-            modes[path] = _merged_mode(base.get(path), ours.get(path), theirs.get(path))
+            modes[path] = merged_mode(base.get(path), ours.get(path), theirs.get(path))
         elif resolution["take"] == "branch":
             kept.append(path)
     entries = [_existing(p, ours.get(p)) for p in kept]

@@ -13,6 +13,7 @@ ALL_TOOLS: Final = (
     Tool(feedback.report_missing_access, read_only=True),
     Tool(git.create_branch, destructive=False, idempotent=True),
     Tool(git.commit_files, destructive=False),
+    Tool(git.cherry_pick, destructive=False),
     Tool(git.merge_branch, destructive=False, idempotent=True),
     Tool(git.lock_actions, destructive=False, idempotent=True),
     # Issues and pull requests: the day-to-day working set.

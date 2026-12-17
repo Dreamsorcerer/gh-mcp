@@ -57,7 +57,7 @@ Rules are evaluated in file order; the first rule whose ``actions`` and
 
 Writes are curated tools only (``create_issue``, ``add_comment``,
 ``create_pr``, ``update_pr``, ``create_branch``, ``commit_files``,
-``merge_branch``, ``lock_actions``, ``create_fork``,
+``cherry_pick``, ``merge_branch``, ``lock_actions``, ``create_fork``,
 ``create_advisory_fork``, ``update_advisory``); reads are covered by
 dedicated tools plus a policy-gated raw GET passthrough (``gh_api_get``).
 
@@ -86,9 +86,9 @@ PRs and forks on any repository:
 Branches
 --------
 
-``create_branch``, ``commit_files``, ``merge_branch`` and ``lock_actions``
-only ever write to a branch carrying the matched rule's ``branch_prefix``,
-which is forced onto whatever name the agent gives.
+``create_branch``, ``commit_files``, ``cherry_pick``, ``merge_branch`` and
+``lock_actions`` only ever write to a branch carrying the matched rule's
+``branch_prefix``, which is forced onto whatever name the agent gives.
 
 ``merge_branch`` (also ``git:commit``) brings such a branch up to date with
 another, such as a pull request with its base. GitHub performs the merge

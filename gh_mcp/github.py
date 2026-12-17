@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import re
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -18,6 +19,8 @@ MAX_PAGES: Final = 10
 # How much of an error response is logged, and is shown to the model when it
 # is not GitHub's JSON: outages are answered with whole HTML pages.
 _MAX_ERROR_BODY: Final = 500
+# What the name and email a commit gives its author cannot have in them.
+_NOT_IN_IDENTITY: Final = re.compile(r"[<>\x00-\x1f]")
 
 logger = logging.getLogger("gh_mcp")
 
@@ -100,15 +103,25 @@ def web_url(api_url: str) -> URL:
     return api.origin().with_host((api.host or "").removeprefix("api."))
 
 
-def git_session(token: str, api_url: str) -> ClientSession:
+def git_session(token: str, origin: URL) -> ClientSession:
     """A session for git's own protocol, which GitHub serves at its web host."""
     # As git gives GitHub a token: for the password of whichever user.
     credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     return ClientSession(
-        base_url=web_url(api_url),
+        base_url=origin,
         headers={hdrs.AUTHORIZATION: f"Basic {credentials}"},
         middlewares=(_check_errors,),
     )
+
+
+async def git_identity(gh: ClientSession) -> tuple[str, str]:
+    """The token user's name and public email, or GitHub's stand-in address."""
+    async with gh.get("/user") as resp:
+        user = await resp.json()
+    login: str = user["login"]
+    name = _NOT_IN_IDENTITY.sub("", user.get("name") or "").strip() or login
+    email = user.get("email") or f"{user['id']}+{login}@users.noreply.github.com"
+    return name, _NOT_IN_IDENTITY.sub("", email)
 
 
 async def paginate(

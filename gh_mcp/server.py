@@ -58,7 +58,8 @@ def build_app(cfg: Config) -> web.Application:
     app[USERS] = auth_cfg["users"]
     app[AUDIT_LOG] = audit
     # gh-actions-lock knows a GitHub by the name of its web host.
-    app[ENGINE] = LockEngine(web_url(api_url).host or "", gh_cfg["token"])
+    origin = web_url(api_url)
+    app[ENGINE] = LockEngine(origin.host or "", gh_cfg["token"])
     aiohttp_mcp_server.setup(
         app,
         name="gh-mcp",
@@ -73,9 +74,9 @@ def build_app(cfg: Config) -> web.Application:
     async def github_client(app: web.Application) -> AsyncIterator[None]:
         async with (
             github_session(gh_cfg["token"], api_url) as sess,
-            git_session(gh_cfg["token"], api_url) as git,
+            git_session(gh_cfg["token"], origin) as git,
         ):
-            app[GATE] = Gate(sess, git, policy, audit)
+            app[GATE] = Gate(sess, git, origin, policy, audit)
             yield
 
     app.cleanup_ctx.append(github_client)

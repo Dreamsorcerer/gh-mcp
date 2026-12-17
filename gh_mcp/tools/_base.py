@@ -14,6 +14,7 @@ from aiohttp_mcp_server import (
     ToolError,
 )
 from pydantic import Field
+from yarl import URL
 
 from ..audit import AuditLog
 from ..config import Constraints
@@ -64,6 +65,7 @@ class Gate:
     gh: ClientSession
     # GitHub as git itself reaches it, for what its API cannot write.
     git: ClientSession
+    git_url: URL
     policy: PolicyEngine
     audit: AuditLog
 

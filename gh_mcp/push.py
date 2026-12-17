@@ -137,12 +137,12 @@ def _advertised(data: bytes) -> tuple[dict[str, str], set[str]]:
 
 
 async def send(
-    git: ClientSession, repo: str, branch: str, old: str, new: str, objects: Objects
+    git: ClientSession, repo: str, branch: str, old: str, new: str, objects: Objects | bytes
 ) -> None:
     """Push ``objects`` to ``repo``, moving ``branch`` from the commit ``old`` to ``new``.
 
-    Not forced: the branch is moved only while it is still at ``old``, which
-    ``new`` is to descend from.
+    Takes loose objects or a pack made by git. The branch is moved only
+    while it is still at ``old``, which ``new`` is to descend from.
     """
     ref = f"refs/heads/{branch}"
     async with git.get(f"/{repo}.git/info/refs", params={"service": _SERVICE}) as resp:
@@ -157,10 +157,11 @@ async def send(
         raise ToolError(f"{branch} has moved on from {old} since it was read: call again")
 
     command = f"{old} {new} {ref}\0 {' '.join(_ASKED)} agent=gh-mcp".encode()
+    pack = objects if isinstance(objects, bytes) else _pack(objects)
     async with git.post(
         f"/{repo}.git/{_SERVICE}",
         # As a file, which is sent a piece at a time however large the pack.
-        data=io.BytesIO(_line(command) + b"0000" + _pack(objects)),
+        data=io.BytesIO(_line(command) + b"0000" + pack),
         headers={
             hdrs.CONTENT_TYPE: f"application/x-{_SERVICE}-request",
             hdrs.ACCEPT: f"application/x-{_SERVICE}-result",
